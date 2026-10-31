@@ -1,15 +1,17 @@
-# Plan: move to WiX v5 (WiX v4 also supported, WiX v3 kept in maintenance) and modernise
+# Plan: move to WiX v7 (v4, v5 and v6 also supported, WiX v3 kept in maintenance) and modernise
 
 Status: **proposal, for review before any code is changed.**
 Scope: everything WiX-related (the extension, the wixlib, the custom actions, the Setup templates, the wizard's WiX detection, CI),
 plus some suggested improvements to the generated add-in (section 7).
 
 Principle: **do not port the WiX v3 design line by line.** Several parts exist only because of WiX v3 or
-old Windows/Office limits. Where WiX 4/5 or MSI can now do the job without custom code, we drop the custom code.
+old Windows/Office limits. Where WiX 4+ or MSI can now do the job without custom code, we drop the custom code.
 
 ---
 
-## 1. What was verified in the WiX sources (tags v4.0.6 and v5.0.2)
+## 1. What was verified in the WiX sources (tags v4.0.6, v5.0.2, v6.0.2 and v7.0.1)
+
+The latest release is **WiX 7.0.1** (`WixToolset.Sdk` 7.0.1 on NuGet, tagged 2026-10-26).
 
 | Fact | Where it is in the WiX sources | Consequence |
 |---|---|---|
@@ -19,16 +21,16 @@ old Windows/Office limits. Where WiX 4/5 or MSI can now do the job without custo
 | `PublishComponent` rows are created as a `PublishComponentSymbol` (`ComponentId, Qualifier, ComponentRef, AppData, FeatureRef`). | `WixToolset.Data/Symbols/PublishComponentSymbol.cs` | Maps 1:1 to what the v3 code writes. |
 | Backend hook `SymbolsFinalized(IntermediateSection)` runs **after** file paths are resolved (`UpdateFileFacadesCommand`) and before the MSI tables are created. | `BindDatabaseCommand.cs` (v5) | Replaces v3 `BinderExtension.DatabaseFinalize` for reading the built add-in assembly. |
 | An extension's wixlib is embedded and returned from `BaseExtensionData.GetLibrary()` via `Intermediate.Load(assembly, resourceName, …)`. | `UtilExtensionData.cs` | Same idea as v3. |
-| The wixlib/intermediate format is **`4.0.0.0` in both v4 and v5**. | `WixToolset.Data/Intermediate.cs` | One wixlib can serve both versions. |
-| **Extension package folder:** WiX 4 loads `wixext4/` from a NuGet package, WiX 5 loads `wixext5/`. | `ExtensionManager.cs`, `WixToolset.Sdk/tools/wix.props` | One NuGet package can contain both builds. |
-| **The v4 and v5 APIs differ.** Example: `IWindowsInstallerDecompilerExtension.PreDecompile` gained a helper parameter, and `IExtensionData.DefaultCulture` was removed. | diff of `src/api/wix/WixToolset.Extensibility` | Build the extension **twice** from one source (`#if WIX4`), referencing Extensibility 4.0.x and 5.0.x. |
+| The wixlib/intermediate format is **`4.0.0.0` in v4, v5, v6 and v7**. | `WixToolset.Data/Intermediate.cs` | One wixlib serves all four versions. |
+| **Extension package folder:** WiX 4 loads `wixext4/` from a NuGet package, WiX 5 `wixext5/`, WiX 6 `wixext6/`, WiX 7 `wixext7/`. | `ExtensionManager.cs`, `WixToolset.Sdk/tools/wix.props` | One NuGet package can contain all four builds. |
+| **The v4 and v5 APIs differ.** Example: `IWindowsInstallerDecompilerExtension.PreDecompile` gained a helper parameter, and `IExtensionData.DefaultCulture` was removed. **From v5 to v7, every interface we use is identical** (`BaseCompilerExtension`, `IWindowsInstallerBackendBinderExtension`, `BaseExtensionData`, `IExtensionData`, `BaseExtensionFactory`, `IParseHelper`). Only `IBindContext`/`ILayoutContext` changed, and we don't use them. | diff of `src/api/wix/WixToolset.Extensibility` | One source. Build it once per major version against Extensibility 4.0.x / 5.0.x / 6.0.x / 7.0.x, with `#if WIX4` only for the few v4 differences. |
+| **From v6 on, the build checks that the OSMF EULA was accepted.** `wix.targets` target `CheckLicenseAcceptance` fails with `WIX7015` unless `%USERPROFILE%\.wix\wix<N>-osmf-eula.txt` exists (created by `wix eula accept` / the `AcceptEula` target with `-p:EulaId=…`) or the `AcceptEula` property is set. | `WixToolset.Sdk/tools/wix.targets` (v7) | Generated v6/v7 Setup projects fail on a fresh machine until the developer accepts the EULA. The wizard and README must say so (D9). Our CI must accept it too (Q1). |
 | Native CA helpers ship as the NuGet package `WixToolset.WcaUtil` (which brings DUtil). | `src/ext/Util/ca/utilca.vcxproj` | No more `$(WIX)sdk\VS2017\inc`. |
 | `Package/@Scope="perMachine|perUser|perUserOrMachine"` exists. | `Compiler_Package.cs` | The template's manual `ALLUSERS=2`/`MSIINSTALLPERUSER` setup goes away. |
 | NetFx extension provides `WIX_IS_NETFRAMEWORK_48_OR_LATER_INSTALLED` and similar. | `src/ext/NetFx/wixlib` | Replaces `NETFRAMEWORK40CLIENT`/`NETFRAMEWORK45`. |
 | WiX UI is now `<ui:WixUI Id="…"/>` from `WixToolset.UI.wixext`. The CA names `WixSetDefaultPerMachineFolder`/`PerUserFolder` are unchanged. | `src/ext/UI/wixlib` | Template UI blocks are mostly a syntax conversion. |
 
-Note: WiX v6 and v7 also exist now. Supporting v6+ later should mostly mean adding a `wixext6` (or later) folder to the package.
-Be aware that WiX v6+ has the *Open Source Maintenance Fee* for commercial users (see open question Q1).
+Note on the *Open Source Maintenance Fee* (OSMF): WiX v6+ README says that if you use WiX to generate revenue, the fee (a GitHub sponsorship of wixtoolset) is required. WiX v4/v5 do not have this requirement, which is a reason to keep supporting them.
 
 ---
 
@@ -54,11 +56,11 @@ was chosen at runtime.
 
 The C++ `SchedAddinRegistration`/`ExecAddinRegistration` and `Register.cpp` are **deleted**, not ported.
 The decompiler extension also becomes unnecessary, because the MSI only has standard tables. We drop it, which also removes
-the main v4/v5 API difference.
+the main v4 vs v5+ API difference.
 
 ### D2. Read add-in metadata with `System.Reflection.Metadata`, not `Assembly.Load`
 
-v3 called `Assembly.Load(bytes)` and `GetTypes()` inside the WiX process. WiX 4/5 runs on modern .NET (`wix.exe`)
+v3 called `Assembly.Load(bytes)` and `GetTypes()` inside the WiX process. WiX 4+ runs on modern .NET (`wix.exe`)
 or inside MSBuild. Loading a .NET Framework add-in that references Office PIAs or VSTO there is fragile:
 type load failures and locked files are likely.
 Instead, read the PE metadata (`System.Reflection.Metadata`, which works on netstandard2.0):
@@ -90,17 +92,17 @@ If it is not needed, the native project disappears entirely.
 - New XML namespace: the v3 one (`http://schemas.microsoft.com/wix/Visio`) is a Microsoft URL and v4 namespaces changed everywhere.
   Proposal: `http://schemas.unmanagedvisio.com/wix/visio` (Q2). Keep the `.xsd` only as an IntelliSense aid for HeatWave.
 - Ship as a **NuGet package** (`UnmanagedVisio.Wix.Extension` or similar) containing
-  `wixext4/…dll`, `wixext5/…dll` and `build/*.targets`, published to nuget.org. Consumers use
+  `wixext4/…dll`, `wixext5/…dll`, `wixext6/…dll`, `wixext7/…dll` and `build/*.targets`, published to nuget.org. Consumers use
   `<PackageReference Include="…" Version="…" />` or `wix extension add`. Stop copying the DLL into the template's `build/` folder.
 
 ### D6. Setup template: SDK-style wixproj
 
 ```xml
-<Project Sdk="WixToolset.Sdk/5.0.2">
+<Project Sdk="WixToolset.Sdk/7.0.1">
   <PropertyGroup><InstallerPlatform>x64</InstallerPlatform></PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="WixToolset.UI.wixext" Version="5.0.2" />
-    <PackageReference Include="WixToolset.Netfx.wixext" Version="5.0.2" />
+    <PackageReference Include="WixToolset.UI.wixext" Version="7.0.1" />
+    <PackageReference Include="WixToolset.Netfx.wixext" Version="7.0.1" />
     <PackageReference Include="UnmanagedVisio.Wix.Extension" Version="2.0.0" />
     <ProjectReference Include="..\$csprojectname$\$csprojectname$.csproj" />
   </ItemGroup>
@@ -110,7 +112,7 @@ If it is not needed, the native project disappears entirely.
 `Launch` conditions, `ui:WixUI`, `WIX_IS_NETFRAMEWORK_48_OR_LATER_INSTALLED`. The Visio 2007/VSTO 4 runtime/`EnableLocalMachineVSTO`
 block is dropped (Visio 2010+ handles per-machine VSTO, and the VSTO runtime ships with Office 2010+).
 Builds with plain `dotnet build`, so CI and command line need no WiX installation at all.
-Choosing WiX v4 instead of v5 only changes the SDK/package versions. The wizard could expose this as an option (Q5).
+Choosing WiX v4, v5 or v6 instead of v7 only changes the SDK/package version numbers (`$wixVersion$` template parameter). The wizard exposes this as an option (D8, Q5).
 
 ### D7. Wizard / VSIX
 
@@ -120,9 +122,9 @@ Choosing WiX v4 instead of v5 only changes the SDK/package versions. The wizard 
 - Update the WiX documentation links in `WizardForm.cs` (they point to v3 pages).
 - Add VS 2026 (`[18.0,19.0)`) to the VSIX `InstallationTarget`s.
 
-### D8. Keep WiX v3 support: frozen v3 line next to the new v4/v5 line
+### D8. Keep WiX v3 support: frozen v3 line next to the new v4–v7 line
 
-WiX v3 cannot load v4/v5 extensions and the other way round, so "support v3" means **a second extension build**.
+WiX v3 cannot load v4+ extensions and the other way round, so "support v3" means **a second extension build**.
 The way to keep that cheap:
 
 - **The v3 extension stays as it is** (custom table, C++ CA, `Assembly.Load` binder). It is already proven in the field.
@@ -133,16 +135,24 @@ The way to keep that cheap:
   instead of `$(WIX)`. The CI then needs no WiX installation for any version.
 - **The code with no WiX dependency is shared.** `VisioPublishInfo.cs` (the Visio GUIDs, qualifiers and AppData logic) and the enums
   are linked into both extensions. Bug fixes there (for example the wrong error message in D3) apply to both.
-- **Same element and attribute names in both lines.** Only the namespace differs (v3: old URL, v4/v5: new one).
-  Moving a user project from v3 to v4/v5 is then `wix convert` plus changing one `xmlns`.
+- **Same element and attribute names in both lines.** Only the namespace differs (v3: old URL, v4+: new one).
+  Moving a user project from v3 to v4+ is then `wix convert` plus changing one `xmlns`.
 - **Behaviour difference, documented:** under v3, `PublishAddin` keeps using the custom action (works in x86 packages).
-  Under v4/v5 it uses plain registry rows (D1).
-- **Templates:** the wizard gets a "WiX version" choice (3 / 4 / 5, default 5). The ProjectGroup gets two Setup sub-templates:
-  `Setup` (SDK-style, v4/v5) and `SetupV3` (current Votive-style files, kept almost as is). `ChildWizard` backs out the
+  Under v4+ it uses plain registry rows (D1).
+- **Templates:** the wizard gets a "WiX version" choice (3 / 4 / 5 / 6 / 7, default 7). The ProjectGroup gets two Setup sub-templates:
+  `Setup` (SDK-style, v4–v7, version number filled in by the wizard) and `SetupV3` (current Votive-style files, kept almost as is). `ChildWizard` backs out the
   one that was not chosen with `WizardBackoutException`, which is the mechanism already used today to skip the Setup project.
-  WiX v3 is offered only if the v3 Votive extension is installed (the existing GUID check). v4/v5 is offered only if HeatWave is installed.
+  WiX v3 is offered only if the v3 Votive extension is installed (the existing GUID check). v4–v7 are offered only if HeatWave is installed.
 - **Distribution:** the v3 DLL keeps shipping inside the v3 template's `build/` folder (v3 has no NuGet extension mechanism).
-  The v4/v5 extension ships as the NuGet package (D5).
+  The v4–v7 extension ships as the NuGet package (D5).
+
+### D9. OSMF EULA handling (WiX v6/v7)
+
+- The wizard does **not** accept the EULA for the user and does not put `AcceptEula` into the generated project.
+  Accepting is the developer's legal decision.
+- When v6 or v7 is selected, the wizard shows a short notice with the link https://wixtoolset.org/osmf/ and the command
+  `wix eula accept wix7` (or wix6). If `%USERPROFILE%\.wix\wix<N>-osmf-eula.txt` already exists, the notice is not shown.
+- The notice also says that v4/v5 do not require the fee, for users who prefer them.
 
 Caveat: WiX v3 is end of life (3.14.1 is the final release, March 2024), and the Votive extension for VS 2022 is its last version.
 Supporting v3 costs little while it stays frozen. I would plan to drop it in a later major release.
@@ -160,7 +170,7 @@ VisioWixExtension/
             VisioExtensionData.cs, Symbols/, VisioErrors.cs, VisioPublishInfo.cs, AddinMetadataReader.cs
   wixlib/   visio.wixproj (WixToolset.Sdk, BindFiles) + VisioExtension_Platform.wxi (_x86/_x64/_arm64)
   ca/       VisioCustomActions.vcxproj (ConfigChangeID only; WixToolset.WcaUtil NuGet; Win32/x64/ARM64)
-  pack/     VisioWixExtension.nuspec or pack project → nupkg with wixext4/ + wixext5/ + build/
+  pack/     pack project → one nupkg with wixext4/ wixext5/ wixext6/ wixext7/ + build/
   test/     xunit tests using WixToolset.Core.TestPackage (build a .wxs → inspect MSI tables)
 ```
 
@@ -180,8 +190,8 @@ VisioWixExtension/
    dump their `PublishComponent`/`AddinRegistration` tables. These are the expected results for Phase 2.
 4. Check that the CI builds the current VSIX with no WiX installed.
 
-**Phase 1 – New extension skeleton (WiX 5 first)**
-1. SDK-style `VisioWixExtension.csproj` (netstandard2.0, `WixToolset.Extensibility` 5.0.x, `PrivateAssets=all`).
+**Phase 1 – New extension skeleton (WiX 7 first)**
+1. SDK-style `VisioWixExtension.csproj` (netstandard2.0, `WixToolset.Extensibility` 7.0.x, `PrivateAssets=all`). The Extensibility version comes from a `WixMajor` property (4/5/6/7).
 2. `VisioExtensionFactory`, `VisioExtensionData` (`GetLibrary`), constants/namespace, `VisioErrors`/`VisioWarnings`.
 3. Test project using `WixToolset.Core.TestPackage` with one trivial `.wxs`. It must build an MSI with the extension loaded.
 
@@ -205,23 +215,24 @@ VisioWixExtension/
 4. Tests: expected `Registry`/`Component` rows. Then a **manual install matrix** on a VM: per-user and per-machine,
    Visio 32 and 64-bit, VSTO and COM. Check that the add-in loads, and that uninstall and repair work.
 
-**Phase 5 – WiX v4 build + packaging**
-1. Second build of the same sources against `WixToolset.Extensibility` 4.0.x (`#if WIX4` only where needed).
-2. Pack one nupkg with `wixext4/` and `wixext5/`. Smoke-test a sample `.wixproj` with `WixToolset.Sdk/4.0.6` and `/5.0.2`.
+**Phase 5 – Builds for v4, v5, v6 + packaging**
+1. Build the same sources against `WixToolset.Extensibility` 4.0.x, 5.0.x and 6.0.x (`#if WIX4` only where needed).
+2. Pack one nupkg with `wixext4/` … `wixext7/`. In CI, build the same sample `.wixproj` with `WixToolset.Sdk` 4.0.6, 5.0.2, 6.0.2 and 7.0.1
+   and compare the resulting MSI tables. They must be identical.
 
 **Phase 6 – Templates + wizard (D6, D7)**
 1. Rewrite `Setup.wixproj` and `Product.wxs` (C# and VB variants) for every combination of `$if$` options
    (COM/VSTO, WixUI variants, Visio files on or off, language).
 2. Keep the current files as the `SetupV3` sub-template (D8). Its only changes are to drop Visio 2007 if Q3 says so, and to keep the
    v3 extension DLL copy into `SetupV3/build/`.
-3. Wizard: "WiX version" choice (3 / 4 / 5), Votive or HeatWave detection, version-specific doc links, and backing out the unused Setup sub-template.
+3. Wizard: "WiX version" choice (3 / 4 / 5 / 6 / 7), OSMF notice for v6/v7 (D9), Votive or HeatWave detection, version-specific doc links, and backing out the unused Setup sub-template.
 4. Run `PanelAddinWizardTestApp` to generate every option combination for each WiX version, and build each Setup project in CI.
 
 **Phase 7 – Cleanup and release**
 1. Fold the `Release_WixExtension` two-pass build into normal project references. Delete (Q8) the legacy VS 2010–2015 projects and solution.
    The WiX v3 line stays (D8).
-2. Update README: which WiX versions are supported, the new XML namespace for v4/v5, migration notes from v3
-   (`wix convert`, change the `xmlns`, `PublishAddin` per-machine needs an x64 package under v4/v5).
+2. Update README: which WiX versions are supported, the OSMF EULA step for v6/v7, the new XML namespace for v4+, migration notes from v3
+   (`wix convert`, change the `xmlns`, `PublishAddin` per-machine needs an x64 package under v4+).
 3. CI: publish nupkg + VSIX.
 
 ---
@@ -240,11 +251,12 @@ VisioWixExtension/
 
 ## 6. Open questions
 
-- **Q1** Target WiX 4 + 5 only, or also v6/v7 now (OSMF fee for commercial users of v6+)?
+- ~~**Q1** Which WiX versions?~~ **Decided: v7 primary, v4/v5/v6 supported, v3 frozen.** Remaining: is this repository's CI
+  allowed to accept the OSMF EULA (`wix eula accept wix6`/`wix7`) on your behalf? It must, to build the v6/v7 smoke tests.
 - **Q2** New XML namespace / NuGet package id. Which domain (unmanagedvisio.com?) and name?
 - **Q3** Drop Visio 2003/2007/2010 support entirely, or keep them as opt-in attributes?
 - **Q4** Can you confirm whether the `ConfigChangeID` reset is still needed for Visio 2016+/M365 (from your experience)?
-- **Q5** Wizard WiX version choice: 3 / 4 / 5 with default 5 (proposed in D8). OK?
+- **Q5** Wizard WiX version choice: 3 / 4 / 5 / 6 / 7 with default 7 (proposed in D8). OK?
 - **Q6** OK to require HeatWave in VS for the Setup project (it is free)?
 - **Q7** For x86 packages: error, or keep a CA fallback for 64-bit registration?
 - **Q8** OK to delete the legacy VS 2010–2015 solution/projects?

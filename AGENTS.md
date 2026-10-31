@@ -87,5 +87,5 @@ Windows only, Visual Studio 2022 with the VS SDK, C++ (v143) and Office/VSTO wor
 
 ## Ongoing work
 
-Migration of the WiX parts to **WiX v5, keeping WiX v4 compatibility and the existing WiX v3 line (frozen, maintenance only)**:
+Migration of the WiX parts to **WiX v7 as primary target, with v4, v5 and v6 also supported (one NuGet package) and the existing WiX v3 line kept frozen**:
 see [`docs/WIX_MIGRATION_PLAN.md`](docs/WIX_MIGRATION_PLAN.md).
