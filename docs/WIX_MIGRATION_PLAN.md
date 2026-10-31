@@ -1,4 +1,4 @@
-# Plan: move to WiX v5 (WiX v4 still supported) and modernise
+# Plan: move to WiX v5 (WiX v4 also supported, WiX v3 kept in maintenance) and modernise
 
 Status: **proposal, for review before any code is changed.**
 Scope: everything WiX-related (the extension, the wixlib, the custom actions, the Setup templates, the wizard's WiX detection, CI),
@@ -120,12 +120,41 @@ Choosing WiX v4 instead of v5 only changes the SDK/package versions. The wizard 
 - Update the WiX documentation links in `WizardForm.cs` (they point to v3 pages).
 - Add VS 2026 (`[18.0,19.0)`) to the VSIX `InstallationTarget`s.
 
+### D8. Keep WiX v3 support: frozen v3 line next to the new v4/v5 line
+
+WiX v3 cannot load v4/v5 extensions and the other way round, so "support v3" means **a second extension build**.
+The way to keep that cheap:
+
+- **The v3 extension stays as it is** (custom table, C++ CA, `Assembly.Load` binder). It is already proven in the field.
+  Existing users' `.wxs` files (old namespace `http://schemas.microsoft.com/wix/Visio`) keep working unchanged.
+  It moves to `VisioWixExtension/v3/` and is put in **maintenance mode**: bug fixes only, no new features.
+- **Its build becomes reproducible from NuGet.** It references the `wix` package 3.14.1 (verified to contain `tools/wix.dll`,
+  `tools/sdk/MsgGen.exe`, `tools/wix.targets`, and `tools/sdk/inc` plus `tools/sdk/vs2017/lib/{x86,x64,arm64}` with `wcautil`/`dutil`)
+  instead of `$(WIX)`. The CI then needs no WiX installation for any version.
+- **The code with no WiX dependency is shared.** `VisioPublishInfo.cs` (the Visio GUIDs, qualifiers and AppData logic) and the enums
+  are linked into both extensions. Bug fixes there (for example the wrong error message in D3) apply to both.
+- **Same element and attribute names in both lines.** Only the namespace differs (v3: old URL, v4/v5: new one).
+  Moving a user project from v3 to v4/v5 is then `wix convert` plus changing one `xmlns`.
+- **Behaviour difference, documented:** under v3, `PublishAddin` keeps using the custom action (works in x86 packages).
+  Under v4/v5 it uses plain registry rows (D1).
+- **Templates:** the wizard gets a "WiX version" choice (3 / 4 / 5, default 5). The ProjectGroup gets two Setup sub-templates:
+  `Setup` (SDK-style, v4/v5) and `SetupV3` (current Votive-style files, kept almost as is). `ChildWizard` backs out the
+  one that was not chosen with `WizardBackoutException`, which is the mechanism already used today to skip the Setup project.
+  WiX v3 is offered only if the v3 Votive extension is installed (the existing GUID check). v4/v5 is offered only if HeatWave is installed.
+- **Distribution:** the v3 DLL keeps shipping inside the v3 template's `build/` folder (v3 has no NuGet extension mechanism).
+  The v4/v5 extension ships as the NuGet package (D5).
+
+Caveat: WiX v3 is end of life (3.14.1 is the final release, March 2024), and the Votive extension for VS 2022 is its last version.
+Supporting v3 costs little while it stays frozen. I would plan to drop it in a later major release.
+
 ---
 
 ## 3. Target layout
 
 ```
 VisioWixExtension/
+  shared/   VisioPublishInfo.cs, enums (no WiX references; linked into both extensions)
+  v3/       existing v3 extension (wixext/, wixlib/, ca/), built from the `wix` 3.14.1 NuGet package
   wixext/   VisioWixExtension.csproj   (SDK-style, netstandard2.0; built twice: WixMajor=4|5)
             VisioExtensionFactory.cs, VisioCompiler.cs, VisioBackendBinderExtension.cs,
             VisioExtensionData.cs, Symbols/, VisioErrors.cs, VisioPublishInfo.cs, AddinMetadataReader.cs
@@ -143,6 +172,13 @@ VisioWixExtension/
 1. Add `AGENTS.md` and this plan (done in this commit).
 2. Decide the open questions (section 6).
 3. Add a GitHub Actions (or updated Azure) Windows job that only builds the new extension and tests, so progress is visible.
+
+**Phase 0.5 – Stabilise the WiX v3 line (D8)**
+1. Move the v3 extension, wixlib and CA to `VisioWixExtension/v3/`. Move `VisioPublishInfo.cs` and the enums to `shared/` (linked).
+2. Switch the v3 projects from `$(WIX)` to the `wix` 3.14.1 NuGet package (wix.dll, MsgGen, wix.targets, SDK headers/libs).
+3. Produce **golden reference MSIs** with the v3 extension (stencil, template, help, add-on, VSTO add-in, COM add-in) and
+   dump their `PublishComponent`/`AddinRegistration` tables. These are the expected results for Phase 2.
+4. Check that the CI builds the current VSIX with no WiX installed.
 
 **Phase 1 – New extension skeleton (WiX 5 first)**
 1. SDK-style `VisioWixExtension.csproj` (netstandard2.0, `WixToolset.Extensibility` 5.0.x, `PrivateAssets=all`).
@@ -176,12 +212,16 @@ VisioWixExtension/
 **Phase 6 – Templates + wizard (D6, D7)**
 1. Rewrite `Setup.wixproj` and `Product.wxs` (C# and VB variants) for every combination of `$if$` options
    (COM/VSTO, WixUI variants, Visio files on or off, language).
-2. Wizard: HeatWave detection, links, optional WiX version choice. Remove the build-time copy of the extension DLL into the templates.
-3. Run `PanelAddinWizardTestApp` to generate every option combination and `dotnet build` each Setup project in CI.
+2. Keep the current files as the `SetupV3` sub-template (D8). Its only changes are to drop Visio 2007 if Q3 says so, and to keep the
+   v3 extension DLL copy into `SetupV3/build/`.
+3. Wizard: "WiX version" choice (3 / 4 / 5), Votive or HeatWave detection, version-specific doc links, and backing out the unused Setup sub-template.
+4. Run `PanelAddinWizardTestApp` to generate every option combination for each WiX version, and build each Setup project in CI.
 
 **Phase 7 – Cleanup and release**
-1. Delete the WiX v3 extension, v3 wixlib projects, `Release_WixExtension` configuration, and (Q8) the legacy VS 2010–2015 projects and solution.
-2. Update README (new XML namespace, migration notes for existing users: v3 → new namespace, `PublishAddin` now needs an x64 package for per-machine).
+1. Fold the `Release_WixExtension` two-pass build into normal project references. Delete (Q8) the legacy VS 2010–2015 projects and solution.
+   The WiX v3 line stays (D8).
+2. Update README: which WiX versions are supported, the new XML namespace for v4/v5, migration notes from v3
+   (`wix convert`, change the `xmlns`, `PublishAddin` per-machine needs an x64 package under v4/v5).
 3. CI: publish nupkg + VSIX.
 
 ---
@@ -204,7 +244,7 @@ VisioWixExtension/
 - **Q2** New XML namespace / NuGet package id. Which domain (unmanagedvisio.com?) and name?
 - **Q3** Drop Visio 2003/2007/2010 support entirely, or keep them as opt-in attributes?
 - **Q4** Can you confirm whether the `ConfigChangeID` reset is still needed for Visio 2016+/M365 (from your experience)?
-- **Q5** Should the wizard offer a WiX 4 / WiX 5 choice, or always generate WiX 5?
+- **Q5** Wizard WiX version choice: 3 / 4 / 5 with default 5 (proposed in D8). OK?
 - **Q6** OK to require HeatWave in VS for the Setup project (it is free)?
 - **Q7** For x86 packages: error, or keep a CA fallback for 64-bit registration?
 - **Q8** OK to delete the legacy VS 2010–2015 solution/projects?
