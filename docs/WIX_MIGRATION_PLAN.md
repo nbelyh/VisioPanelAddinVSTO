@@ -1,0 +1,231 @@
+# Plan: move to WiX v5 (WiX v4 still supported) and modernise
+
+Status: **proposal, for review before any code is changed.**
+Scope: everything WiX-related (the extension, the wixlib, the custom actions, the Setup templates, the wizard's WiX detection, CI),
+plus some suggested improvements to the generated add-in (section 7).
+
+Principle: **do not port the WiX v3 design line by line.** Several parts exist only because of WiX v3 or
+old Windows/Office limits. Where WiX 4/5 or MSI can now do the job without custom code, we drop the custom code.
+
+---
+
+## 1. What was verified in the WiX sources (tags v4.0.6 and v5.0.2)
+
+| Fact | Where it is in the WiX sources | Consequence |
+|---|---|---|
+| Extensions are `netstandard2.0` class libraries that reference the `WixToolset.Extensibility` NuGet package. Entry point is a `BaseExtensionFactory` that lists the compiler, decompiler, extension data and backend types. | `src/ext/Util/wixext/*` | Full rewrite against the new API. `wix.dll`, `CompilerExtension`, `Core.CreateRow` and `MsgGen` no longer exist. |
+| Compiler extension: `ParseElement(Intermediate, IntermediateSection, XElement parent, XElement element, IDictionary<string,string> context)`. For `<File>` children the context contains `FileId`, `ComponentId`, `DirectoryId` and `Win64`. | `WixToolset.Core/Compiler.cs:5386` | Same information as the v3 `contextValues[0..1]`. Uses XLinq. |
+| Custom tables = `IntermediateSymbolDefinition` plus a `TableDefinition` returned from `BaseWindowsInstallerBackendBinderExtension.TableDefinitions`. | `UtilTableDefinitions.cs`, `UtilWindowsInstallerBackendExtension.cs` | Replaces `Tables.xml`. |
+| `PublishComponent` rows are created as a `PublishComponentSymbol` (`ComponentId, Qualifier, ComponentRef, AppData, FeatureRef`). | `WixToolset.Data/Symbols/PublishComponentSymbol.cs` | Maps 1:1 to what the v3 code writes. |
+| Backend hook `SymbolsFinalized(IntermediateSection)` runs **after** file paths are resolved (`UpdateFileFacadesCommand`) and before the MSI tables are created. | `BindDatabaseCommand.cs` (v5) | Replaces v3 `BinderExtension.DatabaseFinalize` for reading the built add-in assembly. |
+| An extension's wixlib is embedded and returned from `BaseExtensionData.GetLibrary()` via `Intermediate.Load(assembly, resourceName, …)`. | `UtilExtensionData.cs` | Same idea as v3. |
+| The wixlib/intermediate format is **`4.0.0.0` in both v4 and v5**. | `WixToolset.Data/Intermediate.cs` | One wixlib can serve both versions. |
+| **Extension package folder:** WiX 4 loads `wixext4/` from a NuGet package, WiX 5 loads `wixext5/`. | `ExtensionManager.cs`, `WixToolset.Sdk/tools/wix.props` | One NuGet package can contain both builds. |
+| **The v4 and v5 APIs differ.** Example: `IWindowsInstallerDecompilerExtension.PreDecompile` gained a helper parameter, and `IExtensionData.DefaultCulture` was removed. | diff of `src/api/wix/WixToolset.Extensibility` | Build the extension **twice** from one source (`#if WIX4`), referencing Extensibility 4.0.x and 5.0.x. |
+| Native CA helpers ship as the NuGet package `WixToolset.WcaUtil` (which brings DUtil). | `src/ext/Util/ca/utilca.vcxproj` | No more `$(WIX)sdk\VS2017\inc`. |
+| `Package/@Scope="perMachine|perUser|perUserOrMachine"` exists. | `Compiler_Package.cs` | The template's manual `ALLUSERS=2`/`MSIINSTALLPERUSER` setup goes away. |
+| NetFx extension provides `WIX_IS_NETFRAMEWORK_48_OR_LATER_INSTALLED` and similar. | `src/ext/NetFx/wixlib` | Replaces `NETFRAMEWORK40CLIENT`/`NETFRAMEWORK45`. |
+| WiX UI is now `<ui:WixUI Id="…"/>` from `WixToolset.UI.wixext`. The CA names `WixSetDefaultPerMachineFolder`/`PerUserFolder` are unchanged. | `src/ext/UI/wixlib` | Template UI blocks are mostly a syntax conversion. |
+
+Note: WiX v6 and v7 also exist now. Supporting v6+ later should mostly mean adding a `wixext6` (or later) folder to the package.
+Be aware that WiX v6+ has the *Open Source Maintenance Fee* for commercial users (see open question Q1).
+
+---
+
+## 2. Key redesign decisions (what we stop doing)
+
+### D1. Add-in registration: stop using a custom table and custom action, generate standard Registry rows
+
+**Today:** `<visio:PublishAddin>` writes the `AddinRegistration` table. A 900-line C++ deferred/rollback CA then
+writes the Visio add-in key (and, for COM add-ins, the `CLSID\InprocServer32 → mscoree.dll` keys) itself,
+handling 32/64-bit views and per-user/per-machine by hand.
+
+**Why that existed:** a WiX v3-era x86 MSI cannot write the 64-bit registry view, and per-user vs per-machine
+was chosen at runtime.
+
+**Now:**
+- `Root="HKMU"` resolves to HKCU or HKLM at install time. This is standard MSI, so per-user vs per-machine is handled without code.
+- Generated packages should be **x64** (`InstallerPlatform=x64`). An x64 MSI can contain both 64-bit and 32-bit
+  components. It also installs on Windows on ARM64 (x64 emulation), and there are no 32-bit Windows versions left that matter.
+- So the compiler extension expands `<visio:PublishAddin>` into ordinary `Component`/`RegistryValue` symbols
+  (one 64-bit and one 32-bit component when the Visio key is redirected, i.e. HKLM). MSI then handles install, repair, uninstall,
+  rollback, logging and ICE validation. **No custom action, no custom table.**
+- ProgId/CLSID/Class/Assembly values for COM add-ins come from explicit attributes, or are auto-detected at bind time (D2).
+
+The C++ `SchedAddinRegistration`/`ExecAddinRegistration` and `Register.cpp` are **deleted**, not ported.
+The decompiler extension also becomes unnecessary, because the MSI only has standard tables. We drop it, which also removes
+the main v4/v5 API difference.
+
+### D2. Read add-in metadata with `System.Reflection.Metadata`, not `Assembly.Load`
+
+v3 called `Assembly.Load(bytes)` and `GetTypes()` inside the WiX process. WiX 4/5 runs on modern .NET (`wix.exe`)
+or inside MSBuild. Loading a .NET Framework add-in that references Office PIAs or VSTO there is fragile:
+type load failures and locked files are likely.
+Instead, read the PE metadata (`System.Reflection.Metadata`, which works on netstandard2.0):
+`AssemblyTitle`/`AssemblyDescription`, the class implementing `Extensibility.IDTExtensibility2` (matched by name),
+its `[Guid]`/`[ProgId]` attributes, assembly identity and runtime version.
+`Marshal.GenerateGuidForType` cannot be used without loading the type. **If `[Guid]` is missing, report an error**.
+The generated templates always emit `[Guid]` and `[ProgId]`, so this only affects hand-written add-ins.
+
+### D3. Keep `PublishComponent` publishing (templates, stencils, help, add-ons)
+
+This is already declarative and is still how Visio finds "featured" content. We port `VisioPublishInfo.cs`
+almost as is, emitting `PublishComponentSymbol`. Changes:
+- The default target becomes **Visio 2013+ (2016 covers 2019/2021/2024/M365, all of which are version 16.0)**.
+  Visio 2003/2007/2010 stay available as opt-in attributes only (Q3).
+- Fix an existing bug: `ParseEnablingPolicy`/`ParseStaticEnableConditions` report `InvalidVisioEdition` instead of an invalid-value error.
+
+### D4. `ConfigChangeID` cache reset: keep it, small and native
+
+Incrementing a registry DWORD cannot be done declaratively, so a CA is still needed. Keep
+`UpdateVisioConfigChangeID32/64` as a tiny native CA built with `WixToolset.WcaUtil` from NuGet, and **build it for
+x86, x64 and arm64** with the WiX naming convention (`Wix4…_X86/_X64/_A64` style via `CreateCustomActionReference`),
+so the right binary is picked for the package platform. Before porting, confirm on current Visio (M365) that the reset is still needed (Q4).
+If it is not needed, the native project disappears entirely.
+
+### D5. Messages, schema, packaging
+
+- `Messages.xml` + `MsgGen.exe` → a hand-written `VisioErrors`/`VisioWarnings` static class returning `WixToolset.Data.Message`.
+  Keep the ids 6501–6600.
+- New XML namespace: the v3 one (`http://schemas.microsoft.com/wix/Visio`) is a Microsoft URL and v4 namespaces changed everywhere.
+  Proposal: `http://schemas.unmanagedvisio.com/wix/visio` (Q2). Keep the `.xsd` only as an IntelliSense aid for HeatWave.
+- Ship as a **NuGet package** (`UnmanagedVisio.Wix.Extension` or similar) containing
+  `wixext4/…dll`, `wixext5/…dll` and `build/*.targets`, published to nuget.org. Consumers use
+  `<PackageReference Include="…" Version="…" />` or `wix extension add`. Stop copying the DLL into the template's `build/` folder.
+
+### D6. Setup template: SDK-style wixproj
+
+```xml
+<Project Sdk="WixToolset.Sdk/5.0.2">
+  <PropertyGroup><InstallerPlatform>x64</InstallerPlatform></PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="WixToolset.UI.wixext" Version="5.0.2" />
+    <PackageReference Include="WixToolset.Netfx.wixext" Version="5.0.2" />
+    <PackageReference Include="UnmanagedVisio.Wix.Extension" Version="2.0.0" />
+    <ProjectReference Include="..\$csprojectname$\$csprojectname$.csproj" />
+  </ItemGroup>
+</Project>
+```
+`Product.wxs` → `<Package Scope="perUserOrMachine">`, `StandardDirectory ProgramFiles6432Folder`,
+`Launch` conditions, `ui:WixUI`, `WIX_IS_NETFRAMEWORK_48_OR_LATER_INSTALLED`. The Visio 2007/VSTO 4 runtime/`EnableLocalMachineVSTO`
+block is dropped (Visio 2010+ handles per-machine VSTO, and the VSTO runtime ships with Office 2010+).
+Builds with plain `dotnet build`, so CI and command line need no WiX installation at all.
+Choosing WiX v4 instead of v5 only changes the SDK/package versions. The wizard could expose this as an option (Q5).
+
+### D7. Wizard / VSIX
+
+- `IsWixInstalled()` checks the **Votive (v3)** package GUID. Opening an SDK-style `.wixproj` in VS needs **FireGiant HeatWave**
+  (building does not), so the check becomes "HeatWave installed". Its package GUID and the project type GUID needed by
+  `.vstemplate` still have to be found by research (Q6).
+- Update the WiX documentation links in `WizardForm.cs` (they point to v3 pages).
+- Add VS 2026 (`[18.0,19.0)`) to the VSIX `InstallationTarget`s.
+
+---
+
+## 3. Target layout
+
+```
+VisioWixExtension/
+  wixext/   VisioWixExtension.csproj   (SDK-style, netstandard2.0; built twice: WixMajor=4|5)
+            VisioExtensionFactory.cs, VisioCompiler.cs, VisioBackendBinderExtension.cs,
+            VisioExtensionData.cs, Symbols/, VisioErrors.cs, VisioPublishInfo.cs, AddinMetadataReader.cs
+  wixlib/   visio.wixproj (WixToolset.Sdk, BindFiles) + VisioExtension_Platform.wxi (_x86/_x64/_arm64)
+  ca/       VisioCustomActions.vcxproj (ConfigChangeID only; WixToolset.WcaUtil NuGet; Win32/x64/ARM64)
+  pack/     VisioWixExtension.nuspec or pack project → nupkg with wixext4/ + wixext5/ + build/
+  test/     xunit tests using WixToolset.Core.TestPackage (build a .wxs → inspect MSI tables)
+```
+
+---
+
+## 4. Phased steps (each phase ends in a buildable, reviewable commit)
+
+**Phase 0 – Groundwork**
+1. Add `AGENTS.md` and this plan (done in this commit).
+2. Decide the open questions (section 6).
+3. Add a GitHub Actions (or updated Azure) Windows job that only builds the new extension and tests, so progress is visible.
+
+**Phase 1 – New extension skeleton (WiX 5 first)**
+1. SDK-style `VisioWixExtension.csproj` (netstandard2.0, `WixToolset.Extensibility` 5.0.x, `PrivateAssets=all`).
+2. `VisioExtensionFactory`, `VisioExtensionData` (`GetLibrary`), constants/namespace, `VisioErrors`/`VisioWarnings`.
+3. Test project using `WixToolset.Core.TestPackage` with one trivial `.wxs`. It must build an MSI with the extension loaded.
+
+**Phase 2 – Port content publishing (D3)**
+1. Port `VisioPublishInfo` and the parsing of `PublishStencil/Template/HelpFile/Addon` to XLinq + `IParseHelper`.
+2. Emit `PublishComponentSymbol`. Reference the ConfigChangeID CA.
+3. Tests: compare the generated `PublishComponent` rows against an MSI built with the **current v3 extension**
+   (golden data: produce a few reference MSIs once and dump the table).
+
+**Phase 3 – Native CA + wixlib (D4)**
+1. Reduce `ca/` to ConfigChangeID. Switch to the `WixToolset.WcaUtil` NuGet. Add x64/ARM64 configurations.
+2. New SDK-style wixlib with per-platform fragments. Embed it into the extension.
+3. Test: the MSI contains the expected `CustomAction`/`Binary` rows for each platform.
+
+**Phase 4 – Add-in registration without CA (D1, D2)**
+1. `AddinMetadataReader` (System.Reflection.Metadata) + unit tests against small sample assemblies (VSTO dll and COM add-in dll).
+2. `<visio:PublishAddin>` parsing (attributes as before: `ProgId, FriendlyName, Description, LoadBehavior,
+   CommandLineSafe, VisioEdition, Type`) generates Registry symbols in HKMU. Add 32/64-bit components when needed.
+   Values that need metadata are filled in during `SymbolsFinalized`.
+3. Error if the package is x86 and a per-machine 64-bit Visio registration is required (or decide on a fallback, Q7).
+4. Tests: expected `Registry`/`Component` rows. Then a **manual install matrix** on a VM: per-user and per-machine,
+   Visio 32 and 64-bit, VSTO and COM. Check that the add-in loads, and that uninstall and repair work.
+
+**Phase 5 – WiX v4 build + packaging**
+1. Second build of the same sources against `WixToolset.Extensibility` 4.0.x (`#if WIX4` only where needed).
+2. Pack one nupkg with `wixext4/` and `wixext5/`. Smoke-test a sample `.wixproj` with `WixToolset.Sdk/4.0.6` and `/5.0.2`.
+
+**Phase 6 – Templates + wizard (D6, D7)**
+1. Rewrite `Setup.wixproj` and `Product.wxs` (C# and VB variants) for every combination of `$if$` options
+   (COM/VSTO, WixUI variants, Visio files on or off, language).
+2. Wizard: HeatWave detection, links, optional WiX version choice. Remove the build-time copy of the extension DLL into the templates.
+3. Run `PanelAddinWizardTestApp` to generate every option combination and `dotnet build` each Setup project in CI.
+
+**Phase 7 – Cleanup and release**
+1. Delete the WiX v3 extension, v3 wixlib projects, `Release_WixExtension` configuration, and (Q8) the legacy VS 2010–2015 projects and solution.
+2. Update README (new XML namespace, migration notes for existing users: v3 → new namespace, `PublishAddin` now needs an x64 package for per-machine).
+3. CI: publish nupkg + VSIX.
+
+---
+
+## 5. Risks
+
+| Risk | Mitigation |
+|---|---|
+| HKMU + 32/64-bit components for per-user installs write the same HKCU value twice (HKCU\Software is not redirected) | Make the 32-bit-view component conditional on per-machine (`ALLUSERS=1`) or on 64-bit Windows. Cover this in the install matrix. |
+| HeatWave GUID / project type unknown; VS may not load SDK wixproj without it | Research in Phase 6. Building does not depend on it. |
+| Existing users' `.wxs` files break (namespace, x64 requirement) | Migration notes. Optionally keep accepting the old namespace with a warning. |
+| VSTO per-machine `|vstolocal` behaviour on current M365 | Covered by the install matrix. |
+| Native CA still needed even if ConfigChangeID turns out to be obsolete | Q4. Then the CA and the Binary disappear. |
+
+---
+
+## 6. Open questions
+
+- **Q1** Target WiX 4 + 5 only, or also v6/v7 now (OSMF fee for commercial users of v6+)?
+- **Q2** New XML namespace / NuGet package id. Which domain (unmanagedvisio.com?) and name?
+- **Q3** Drop Visio 2003/2007/2010 support entirely, or keep them as opt-in attributes?
+- **Q4** Can you confirm whether the `ConfigChangeID` reset is still needed for Visio 2016+/M365 (from your experience)?
+- **Q5** Should the wizard offer a WiX 4 / WiX 5 choice, or always generate WiX 5?
+- **Q6** OK to require HeatWave in VS for the Setup project (it is free)?
+- **Q7** For x86 packages: error, or keep a CA fallback for 64-bit registration?
+- **Q8** OK to delete the legacy VS 2010–2015 solution/projects?
+
+---
+
+## 7. Suggested improvements to the generated add-in
+
+These are independent of WiX and could be done before or after the migration:
+
+1. **Target .NET Framework 4.8** (currently 4.6 in the template) and match it in the installer's NetFx check.
+2. **Drop Visio 2003/2007 code paths:** legacy `CommandBars` + `AxHost` image conversion (`AddinCommandBars.*`),
+   Visio 2007 VSTO prerequisites. That removes a lot of `$if$` complexity in the templates.
+3. **Ribbon XML as the only/primary ribbon option.** It works for both COM and VSTO. The designer ribbon is VSTO-only
+   and harder to maintain.
+4. **High-DPI:** the task pane is a WinForms form hosted in a Visio anchor window. Set
+   `AutoScaleMode.Dpi`, handle `DpiChanged`, and ship larger or vector (SVG via `getImage`) ribbon icons. On current
+   multi-monitor setups the panel is often blurry or wrongly sized.
+5. **Stop checking in interop DLLs** (`Addin/Interop/*.dll`). Reference the installed PIAs or NuGet packages instead
+   (needs checking which Visio PIA packages are officially available).
+6. **Robustness:** wrap Visio event handlers and ribbon callbacks in try/catch with logging (an unhandled exception
+   disables the add-in in Office). Release COM objects deterministically in `PanelFrame`/`PanelManager`.
+7. **VS 2026 support** in the VSIX manifest (VS 17.x only today), and SDK-style projects for the wizard and VSIX build.
+8. Optionally a **WPF** variant of the task pane (hosted via `ElementHost`) for a modern UI.
