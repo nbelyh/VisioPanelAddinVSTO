@@ -157,9 +157,11 @@ The way to keep that cheap:
 Caveat: WiX v3 is end of life (3.14.1 is the final release, March 2024), and the Votive extension for VS 2022 is its last version.
 Supporting v3 costs little while it stays frozen. I would plan to drop it in a later major release.
 
-### D10. Visual Studio 2026 (version 18) as the development environment
+### D10. Visual Studio 2022 and 2026
 
-The maintainer develops on VS 2026, so the build must work there without VS 2022 installed:
+The maintainer has both installed. Use **VS 2022** for the current solution and the WiX v3 line: it is the only one with
+Votive, so the v3 `.wixproj` files load there. Use **VS 2026** to check the new work and that the extension installs and runs there.
+Goal: by the end of the migration, the build works on VS 2026 alone, without VS 2022:
 
 - **VSIX manifest:** `InstallationTarget` is `[17.0,18.0)` today, so the extension **cannot be installed in VS 2026**.
   Change it to `[17.0,19.0)` and the `CoreEditor` prerequisite to `[17.0,19.0)`. Drop the VS 2017/2019 targets (15.x/16.x) unless still wanted (Q8).
