@@ -65,7 +65,7 @@ It handles both registry views (`KEY_WOW64_32KEY`/`64KEY`) and per-user/per-mach
 
 ## Build
 
-Windows only, Visual Studio 2022 with the VS SDK, C++ (v143) and Office/VSTO workloads.
+Windows only. Visual Studio 2022 or 2026 with the VS SDK, C++ and Office/VSTO workloads (VS 2026 notes: see D10 in the migration plan).
 
 - Current state: **requires WiX Toolset v3** (the `WIX` environment variable, `Wix.targets`, `MsgGen.exe`)
   and the Votive VS extension (needed by the wizard to enable the Setup option).

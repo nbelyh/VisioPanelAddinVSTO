@@ -157,6 +157,26 @@ The way to keep that cheap:
 Caveat: WiX v3 is end of life (3.14.1 is the final release, March 2024), and the Votive extension for VS 2022 is its last version.
 Supporting v3 costs little while it stays frozen. I would plan to drop it in a later major release.
 
+### D10. Visual Studio 2026 (version 18) as the development environment
+
+The maintainer develops on VS 2026, so the build must work there without VS 2022 installed:
+
+- **VSIX manifest:** `InstallationTarget` is `[17.0,18.0)` today, so the extension **cannot be installed in VS 2026**.
+  Change it to `[17.0,19.0)` and the `CoreEditor` prerequisite to `[17.0,19.0)`. Drop the VS 2017/2019 targets (15.x/16.x) unless still wanted (Q8).
+- **C++ toolset:** `VisioCustomActions.2017.vcxproj` pins `PlatformToolset=v143` (VS 2022). In VS 2026 either install the
+  "MSVC v143" individual component or retarget to the VS 2026 toolset. Retargeting is preferred, and the new CA project (Phase 3) should not pin an old toolset.
+- **WiX v3 in the IDE:** the WiX v3 Votive extension only exists up to VS 2022, so v3 `.wixproj` files will not *load* in VS 2026.
+  They still *build* with MSBuild once Phase 0.5 points them at the `wix` 3.14.1 NuGet package. So Phase 0.5 is also what makes
+  the current solution buildable on VS 2026. In the wizard, the v3 choice stays tied to Votive being installed, which means it is not offered in VS 2026.
+- **WiX v4+ in the IDE:** check whether HeatWave is available for VS 2026 (Q6). Building does not depend on it.
+- **Office/VSTO workload:** the VSTO add-in template needs the "Office/SharePoint development" tools. Confirm they are installable in VS 2026.
+  The wizard's `IsVstoInstalled()` reads `HKLM\<RegistryRoot>\Setup\VSTO`. Since VS 2017, VS uses a private registry hive, so this check
+  may be wrong on VS 2017+. Verify it on VS 2026.
+- **Target frameworks:** the wizard/VSIX use .NET Framework 4.7.2 (fine). The add-in template uses 4.6, whose targeting pack may not be offered
+  by VS 2026. Another reason for moving the template to 4.8 (section 7).
+- The wizard's VS-version switches (`GetVsToolsVersion`, `GetVstoHostPackageGuid`, VSTO download link) all have defaults that cover 18,
+  but they should be tested once in VS 2026.
+
 ---
 
 ## 3. Target layout
@@ -259,7 +279,7 @@ VisioWixExtension/
 - **Q5** Wizard WiX version choice: 3 / 4 / 5 / 6 / 7 with default 7 (proposed in D8). OK?
 - **Q6** OK to require HeatWave in VS for the Setup project (it is free)?
 - **Q7** For x86 packages: error, or keep a CA fallback for 64-bit registration?
-- **Q8** OK to delete the legacy VS 2010–2015 solution/projects?
+- **Q8** OK to delete the legacy VS 2010–2015 solution/projects? And which VS versions should the VSIX support: 2022 + 2026 only, or also 2017/2019?
 
 ---
 
@@ -279,5 +299,5 @@ These are independent of WiX and could be done before or after the migration:
    (needs checking which Visio PIA packages are officially available).
 6. **Robustness:** wrap Visio event handlers and ribbon callbacks in try/catch with logging (an unhandled exception
    disables the add-in in Office). Release COM objects deterministically in `PanelFrame`/`PanelManager`.
-7. **VS 2026 support** in the VSIX manifest (VS 17.x only today), and SDK-style projects for the wizard and VSIX build.
+7. **VS 2026 support** (see D10), and SDK-style projects for the wizard and VSIX build.
 8. Optionally a **WPF** variant of the task pane (hosted via `ElementHost`) for a modern UI.
